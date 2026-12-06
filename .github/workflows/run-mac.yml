@@ -38,7 +38,6 @@ jobs:
           t=t.replace(m2,'    }\n\n    var body: some View {\n        interactive\n'+m2,1)
           open(p,'w').write(head+t)
           PYEOF
-          sed -i 's/^          //' "$RUNNER_TEMP/patch.py"
           ok=""
           try_build(){ rm -rf build; make app > "$OUT/03-app-$1.txt" 2>&1 && ok="$1" ; tail -5 "$OUT/03-app-$1.txt"; }
           try_build head
@@ -125,7 +124,6 @@ jobs:
           func press(_ k: CGKeyCode, _ f: CGEventFlags) { for d in [true,false] { let e = CGEvent(keyboardEventSource: nil, virtualKey: k, keyDown: d)!; e.flags = f; e.post(tap: .cghidEventTap) }; usleep(400000) }
           switch CommandLine.arguments[1] { case "L": press(37, [.maskControl,.maskAlternate]); case "N": press(45, [.maskControl,.maskAlternate]); case "D": press(2, [.maskControl,.maskAlternate]); case "settings": press(43,.maskCommand); case "open": press(31,.maskCommand); default: break }
           SW
-          sed -i 's/^          //' "$RUNNER_TEMP/key.swift"
           swiftc -O "$RUNNER_TEMP/key.swift" -o "$RUNNER_TEMP/key" 2>>"$OUT/08-driver.log"
           say "6 global hotkey Ctrl+Opt+L: capture bar"
           "$RUNNER_TEMP/key" L; sleep 2; shot capture-bar
@@ -166,10 +164,10 @@ jobs:
             ffmpeg -y -i run.mov -vf "scale=1280:-2,fps=15" -c:v libx264 -crf 30 -preset veryfast -an walkthrough.mp4 2>&1 | tail -2
             echo "video source: screencapture -v" > video-source.txt
           else
-            ffmpeg -y -framerate 2 -pattern_type glob -i 'tick-*.png' -vf "scale=1280:-2" -c:v libx264 -crf 30 -pix_fmt yuv420p walkthrough.mp4 2>&1 | tail -2 || true
+            if ls tick-*.png >/dev/null 2>&1; then ffmpeg -y -framerate 2 -pattern_type glob -i 'tick-*.png' -vf "scale=1280:-2" -c:v libx264 -crf 30 -pix_fmt yuv420p walkthrough.mp4 2>&1 | tail -2; else echo 'no stills captured'; fi
             echo "video source: stitched stills at 2 fps (screencapture -v was not available)" > video-source.txt
           fi
-          ls -la walkthrough.mp4 video-source.txt 2>&1; cat video-source.txt
+          ls -la walkthrough.mp4 video-source.txt 2>&1 || true; cat video-source.txt || true
           rm -f tick-*.png
           grep STEP 08-driver.log > steps.txt || true
           du -sh "$OUT"
