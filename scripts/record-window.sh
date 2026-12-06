@@ -13,6 +13,7 @@ while [ $SECONDS -lt $END ]; do
   sleep "$DELAY"
 done
 echo "frames=$i missed(no window)=$miss"
+RATE=$(python3 -c "print(max(1,round($i/$DUR*100)/100))")  # real capture rate, so the clip plays at real speed
 [ "$i" -ge 2 ] || { echo "no window frames captured"; exit 1; }
 # windows differ in size: pad every frame onto one fixed canvas
-ffmpeg -v error -y -framerate "$FPS" -pattern_type glob -i "$TMP/f*.png" -vf "scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2:color=black" -c:v libx264 -pix_fmt yuv420p "$OUT" && echo "METHOD=window-frame-loop OUT=$OUT frames=$i"
+ffmpeg -v error -y -framerate "$RATE" -pattern_type glob -i "$TMP/f*.png" -vf "scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2:color=black" -c:v libx264 -pix_fmt yuv420p -r 10 "$OUT" && echo "METHOD=window-frame-loop OUT=$OUT frames=$i"

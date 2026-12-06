@@ -1,0 +1,56 @@
+name: cadence-walkthrough
+on: workflow_dispatch
+jobs:
+  proof:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare (ffmpeg, compile helpers, permissions)
+        run: |
+          mkdir -p "$OUT/shots"
+          brew install ffmpeg >/dev/null 2>&1 || true
+          swiftc -O scripts/sendkey.swift -o /tmp/sendkey 2>&1 | tee "$OUT/00-sendkey-build.txt"
+          swiftc -O scripts/winlist.swift -o /tmp/winlist 2>&1 | tee -a "$OUT/00-sendkey-build.txt"
+          ls -la /tmp/sendkey /tmp/winlist | tee -a "$OUT/00-sendkey-build.txt"
+          bash scripts/grant-tcc.sh /tmp/sendkey /tmp/winlist 2>&1 | tee "$OUT/00-tcc.txt"
+      - name: Build Cadence (upstream HEAD plus the 2-file compile patch)
+        run: |
+          git clone https://github.com/ashwingopalsamy/Cadence.git "$HOME/cad"
+          cd "$HOME/cad"; git rev-parse HEAD | tee "$OUT/commit.txt"
+          python3 "$GITHUB_WORKSPACE/scripts/patch_head.py"; git diff > "$OUT/patch-head.diff"
+          make app 2>&1 | tail -25 | tee "$OUT/03-app.txt"
+          test -x build/Cadence.app/Contents/MacOS/Cadence
+          swift build -c release --product cadence 2>&1 | tail -3
+      - name: Walkthrough with full-screen and window recording
+        continue-on-error: true
+        run: |
+          cd "$HOME/cad"
+          D="$HOME/Library/Containers/in.ashwingopalsamy.cadence/Data/Library/Application Support/Cadence-dev"
+          rm -rf "$D"; mkdir -p "$D"; export CADENCE_HOME="$D"
+          C="$(swift build -c release --show-bin-path)/cadence"
+          "$C" demo seed > "$OUT/05-seed.txt" 2>&1
+          bash "$GITHUB_WORKSPACE/scripts/record-screen.sh" 140 "$OUT/screen.mp4" > "$OUT/10-record-screen.log" 2>&1 &
+          R1=$!
+          bash "$GITHUB_WORKSPACE/scripts/record-window.sh" Cadence 120 "$OUT/cadence-window.mp4" 4 > "$OUT/12-record-window.log" 2>&1 &
+          R2=$!
+          sleep 4
+          (CADENCE_HOME="$D" build/Cadence.app/Contents/MacOS/Cadence > "$OUT/09-app.log" 2>&1 &); sleep 8
+          bash "$GITHUB_WORKSPACE/scripts/walkthrough.sh"
+          wait $R2 || true; wait $R1 || true
+          cat "$OUT/10-record-screen.log" "$OUT/12-record-window.log" >> "$OUT/proof.txt"
+          "$C" today > "$OUT/11-cli-today.txt" 2>&1
+      - name: Verdict
+        if: always()
+        run: |
+          cd "$OUT"
+          { for f in screen.mp4 cadence-window.mp4; do printf "%s: " $f; ls -la $f 2>&1 | awk '{print $5" bytes"}'; ffprobe -v error -show_entries format=duration -of csv=p=0 $f 2>&1; done
+            printf "distinct screenshots: "; md5 -q shots/*.png 2>/dev/null | sort -u | wc -l; } | tee verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: walkthrough
+          path: out
+          retention-days: 3
