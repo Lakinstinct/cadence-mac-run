@@ -10,7 +10,7 @@ jobs:
       - name: Clone original (Apache-2.0, ashwingopalsamy/Cadence)
         run: |
           mkdir -p "$OUT/shots"
-          git clone --depth 1 https://github.com/ashwingopalsamy/Cadence.git "$HOME/cad"
+          git clone https://github.com/ashwingopalsamy/Cadence.git "$HOME/cad"
           git -C "$HOME/cad" rev-parse HEAD | tee "$OUT/commit.txt"
           { sw_vers; swift --version; xcodebuild -version; system_profiler SPDisplaysDataType | grep -i resolution; } 2>&1 | tee "$OUT/00-versions.txt"
 
