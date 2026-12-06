@@ -32,9 +32,9 @@ jobs:
           rm -rf "$D"; mkdir -p "$D"; export CADENCE_HOME="$D"
           C="$(swift build -c release --show-bin-path)/cadence"
           "$C" demo seed > "$OUT/05-seed.txt" 2>&1
-          bash "$GITHUB_WORKSPACE/scripts/record-screen.sh" 330 "$OUT/screen.mp4" > "$OUT/10-record-screen.log" 2>&1 &
+          bash "$GITHUB_WORKSPACE/scripts/record-screen.sh" 420 "$OUT/screen.mp4" > "$OUT/10-record-screen.log" 2>&1 &
           R1=$!
-          bash "$GITHUB_WORKSPACE/scripts/record-window.sh" Cadence 300 "$OUT/cadence-window.mp4" 4 > "$OUT/12-record-window.log" 2>&1 &
+          bash "$GITHUB_WORKSPACE/scripts/record-window.sh" Cadence 400 "$OUT/cadence-window.mp4" 4 > "$OUT/12-record-window.log" 2>&1 &
           R2=$!
           sleep 4
           sleep 2
