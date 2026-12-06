@@ -1,79 +1,143 @@
 name: run-original-cadence-mac
 on: workflow_dispatch
 jobs:
-  run:
+  ui-test:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 75
+    env:
+      OUT: ${{ github.workspace }}/out
     steps:
       - name: Clone original (Apache-2.0, ashwingopalsamy/Cadence)
-        run: git clone --depth 1 https://github.com/ashwingopalsamy/Cadence.git "$HOME/cad" && cd "$HOME/cad" && git rev-parse HEAD | tee "$GITHUB_WORKSPACE/commit.txt"
-      - name: Versions
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          { sw_vers; swift --version; xcodebuild -version; } 2>&1 | tee "$GITHUB_WORKSPACE/out/00-versions.txt"
-      - name: Build + core tests
-        run: |
-          cd "$HOME/cad"
-          swift build -c release --product cadence 2>&1 | tail -15 | tee "$GITHUB_WORKSPACE/out/01-build-cli.txt"
-          (swift test --skip CadenceUITests.Snapshot --skip CadenceUITests.CLIWriteLatencyTests 2>&1 | tail -40) | tee "$GITHUB_WORKSPACE/out/02-tests.txt" || true
-      - name: Build the real app bundle (ad-hoc signed)
-        run: cd "$HOME/cad" && make app 2>&1 | tail -20 | tee "$GITHUB_WORKSPACE/out/03-app.txt" && ls -la build/Cadence.app/Contents/MacOS
-      - name: CLI end to end on a scratch store
-        continue-on-error: true
-        run: |
-          cd "$HOME/cad"; export CADENCE_HOME="$RUNNER_TEMP/cli-home"; mkdir -p "$CADENCE_HOME"
-          C="$(swift build -c release --show-bin-path)/cadence"
-          {
-          for c in "doctor" "today" 'log "Merged ACME-482913 retry fix @14:30"' 'plan add "Draft the idempotency ADR"' "today" "standup" "today --json"; do
-            echo "\$ cadence $c"; eval "$C $c" 2>&1 | head -40; echo
-          done
-          } | tee "$GITHUB_WORKSPACE/out/04-cli-flow.txt"
-          $C --help 2>&1 | tee "$GITHUB_WORKSPACE/out/05-cli-help.txt" | head -60
-      - name: Snapshot suite (renders every surface light/dark)
-        continue-on-error: true
+          mkdir -p "$OUT/shots"
+          git clone --depth 1 https://github.com/ashwingopalsamy/Cadence.git "$HOME/cad"
+          git -C "$HOME/cad" rev-parse HEAD | tee "$OUT/commit.txt"
+          { sw_vers; swift --version; xcodebuild -version; system_profiler SPDisplaysDataType | grep -i resolution; } 2>&1 | tee "$OUT/00-versions.txt"
+
+      - name: Build and test
         run: |
           cd "$HOME/cad"
-          swift test --filter CadenceUITests.Snapshot 2>&1 | tail -20 | tee "$GITHUB_WORKSPACE/out/06-snapshots.txt"
-          mkdir -p "$GITHUB_WORKSPACE/out/suite" && cp -R docs/snapshots/suite/. "$GITHUB_WORKSPACE/out/suite/" 2>/dev/null || true
-      - name: Token sheets (real SwiftUI surfaces incl. settings, capture bar, panel)
+          swift build -c release --product cadence 2>&1 | tail -15 | tee "$OUT/01-build-cli.txt"
+          swift test --skip CadenceUITests.Snapshot --skip CadenceUITests.CLIWriteLatencyTests 2>&1 | tail -40 | tee "$OUT/02-tests.txt" || true
+          make app 2>&1 | tail -20 | tee "$OUT/03-app.txt"
+          make symbols 2>&1 | tail -5 | tee "$OUT/03b-no-network-symbols.txt" || true
+          codesign -d --entitlements - build/Cadence.app 2>&1 | tee "$OUT/03c-entitlements.txt" || true
+
+      - name: Try to grant Accessibility + Screen Recording to the runner shell (best effort, needed to drive the UI)
         continue-on-error: true
-        run: cd "$HOME/cad" && make token-sheet 2>&1 | tail -10 | tee "$GITHUB_WORKSPACE/out/07-tokensheet.txt"; mkdir -p "$GITHUB_WORKSPACE/out/sheets" && cp "$HOME/cad"/docs/snapshots/*.png "$GITHUB_WORKSPACE/out/sheets/" || true
-      - name: Launch the real app, drive it, record screen
+        run: |
+          for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+            for c in /bin/bash /usr/bin/osascript /usr/sbin/screencapture /usr/bin/swift; do
+              for s in kTCCServiceAccessibility kTCCServiceScreenCapture kTCCServiceAppleEvents; do
+                sudo sqlite3 "$db" "INSERT OR REPLACE INTO access VALUES('$s','$c',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$(date +%s));" 2>&1 | head -1
+              done
+            done
+          done 2>&1 | tee "$OUT/04-tcc.txt"
+          osascript -e 'tell application "System Events" to count processes' 2>&1 | tee -a "$OUT/04-tcc.txt"
+
+      - name: Seed a scratch store (ACME demo data) and CLI flow
         continue-on-error: true
         run: |
           cd "$HOME/cad"
           D="$HOME/Library/Containers/in.ashwingopalsamy.cadence/Data/Library/Application Support/Cadence-dev"
-          mkdir -p "$D"
+          rm -rf "$D"; mkdir -p "$D"
+          C="$(swift build -c release --show-bin-path)/cadence"
           export CADENCE_HOME="$D"
-          (swift build -c release --show-bin-path >/dev/null; "$(swift build -c release --show-bin-path)/cadence" demo seed) 2>&1 | tee "$GITHUB_WORKSPACE/out/08-seed.txt" || true
-          osascript -e 'tell application "System Events" to get name of every process' >/dev/null 2>&1 || echo "osascript/System Events: not permitted" | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt"
-          screencapture -x "$GITHUB_WORKSPACE/out/10-desktop-before.png" || echo "screencapture failed" | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt"
-          (screencapture -v -V 45 "$GITHUB_WORKSPACE/out/run.mov" &) ; sleep 2
-          (CADENCE_HOME="$D" build/Cadence.app/Contents/MacOS/Cadence > "$GITHUB_WORKSPACE/out/09-app.log" 2>&1 &) ; sleep 8
-          screencapture -x "$GITHUB_WORKSPACE/out/11-after-launch.png" || true
-          # Hotkeys as real key events: ctrl+opt+L capture, ctrl+opt+N note, ctrl+opt+D discreet, cmd+, settings
+          { for c in "demo seed" "doctor" "today" 'log "Merged ACME-482913 retry fix @14:30"' 'plan add "Draft the idempotency ADR"' "today" "standup" "today --json" "--help"; do
+              echo "\$ cadence $c"; "$C" $c 2>&1 | head -50; echo; done; } | tee "$OUT/05-cli-flow.txt"
+
+      - name: Surfaces as rendered by the project's own snapshot suite and token sheets
+        continue-on-error: true
+        run: |
+          cd "$HOME/cad"
+          swift test --filter CadenceUITests.Snapshot 2>&1 | tail -20 | tee "$OUT/06-snapshots.txt"
+          mkdir -p "$OUT/suite" && cp -R docs/snapshots/suite/. "$OUT/suite/" 2>/dev/null || true
+          make token-sheet 2>&1 | tail -5 | tee "$OUT/07-tokensheet.txt"
+          mkdir -p "$OUT/sheets" && cp docs/snapshots/*.png "$OUT/sheets/" || true
+
+      - name: Launch the real app and drive the UI with screenshots at every step
+        continue-on-error: true
+        run: |
+          cd "$HOME/cad"
+          D="$HOME/Library/Containers/in.ashwingopalsamy.cadence/Data/Library/Application Support/Cadence-dev"
+          S="$OUT/shots"; n=0
+          shot(){ n=$((n+1)); screencapture -x "$S/$(printf %02d $n)-$1.png" 2>>"$OUT/08-driver.log" || echo "screencapture failed at $1" >>"$OUT/08-driver.log"; }
+          say(){ echo "[$(date +%T)] STEP $*" | tee -a "$OUT/08-driver.log"; }
+          osa(){ osascript -e "$1" >>"$OUT/08-driver.log" 2>&1 && echo "  ok: $1" >>"$OUT/08-driver.log" || echo "  FAILED: $1" >>"$OUT/08-driver.log"; }
+          # Real video if allowed; stills are always kept as the fallback
+          (screencapture -v -V 240 "$OUT/run.mov" >>"$OUT/08-driver.log" 2>&1 &) ; sleep 2
+          # a ticker so the stills can be stitched into a video if run.mov is empty
+          ( i=0; while [ $i -lt 480 ]; do screencapture -x "$OUT/tick-$(printf %04d $i).png" 2>/dev/null; i=$((i+1)); sleep 0.5; done ) &
+          say "1 desktop before launch"; shot desktop-before
+          say "2 launch Cadence.app against the dev store"
+          (CADENCE_HOME="$D" build/Cadence.app/Contents/MacOS/Cadence >"$OUT/09-app.log" 2>&1 &) ; sleep 8
+          shot after-launch-menubar
+          osa 'tell application "System Events" to tell process "Cadence" to get {name of every window, name of every menu bar item of menu bar 2}'
+          say "3 click the menu-bar mark (opens the panel)"
+          osa 'tell application "System Events" to tell process "Cadence" to click menu bar item 1 of menu bar 2'; sleep 2; shot panel-open
+          osa 'tell application "System Events" to tell process "Cadence" to get entire contents of window 1' ; sleep 1
+          say "4 accessibility tree of the panel (UI structure evidence)"
+          osascript -e 'tell application "System Events" to tell process "Cadence" to get description of every UI element of window 1' >"$OUT/10-ax-panel.txt" 2>&1 || true
+          say "5 type into the panel log field"
+          osa 'tell application "System Events" to keystroke "Reviewed ACME-482913 for Priya @15:00"'; sleep 1; shot panel-typed
+          osa 'tell application "System Events" to key code 36'; sleep 2; shot panel-saved
           cat > "$RUNNER_TEMP/key.swift" <<'SW'
           import CoreGraphics, Foundation
-          func press(_ k: CGKeyCode, _ f: CGEventFlags) { for d in [true,false] { let e = CGEvent(keyboardEventSource: nil, virtualKey: k, keyDown: d)!; e.flags = f; e.post(tap: .cghidEventTap) }; usleep(300000) }
-          let a = CommandLine.arguments[1]
-          switch a { case "L": press(37, [.maskControl,.maskAlternate]); case "N": press(45, [.maskControl,.maskAlternate]); case "D": press(2, [.maskControl,.maskAlternate]); case "settings": press(43,.maskCommand); default: break }
+          func press(_ k: CGKeyCode, _ f: CGEventFlags) { for d in [true,false] { let e = CGEvent(keyboardEventSource: nil, virtualKey: k, keyDown: d)!; e.flags = f; e.post(tap: .cghidEventTap) }; usleep(400000) }
+          switch CommandLine.arguments[1] { case "L": press(37, [.maskControl,.maskAlternate]); case "N": press(45, [.maskControl,.maskAlternate]); case "D": press(2, [.maskControl,.maskAlternate]); case "settings": press(43,.maskCommand); case "open": press(31,.maskCommand); default: break }
           SW
           sed -i 's/^          //' "$RUNNER_TEMP/key.swift"
-          for k in L N D settings; do
-            swiftc -O "$RUNNER_TEMP/key.swift" -o "$RUNNER_TEMP/key" 2>>"$GITHUB_WORKSPACE/out/09-app.log" || break
-            "$RUNNER_TEMP/key" $k; sleep 3
-            screencapture -x "$GITHUB_WORKSPACE/out/12-after-hotkey-$k.png" || true
-            osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
-          done
-          sleep 5; pkill -INT screencapture || true; sleep 2
-          ls -la "$GITHUB_WORKSPACE/out" | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt"
-          sqlite3 "$D"/*.sqlite* "select count(*) from sqlite_master" 2>&1 | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt" || ls -R "$D" | head -30 | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt"
-          mkdir -p "$GITHUB_WORKSPACE/out/store" && ls -laR "$D" > "$GITHUB_WORKSPACE/out/store/tree.txt" 2>&1 || true
+          swiftc -O "$RUNNER_TEMP/key.swift" -o "$RUNNER_TEMP/key" 2>>"$OUT/08-driver.log"
+          say "6 global hotkey Ctrl+Opt+L: capture bar"
+          "$RUNNER_TEMP/key" L; sleep 2; shot capture-bar
+          osa 'tell application "System Events" to keystroke "Wrote the ADR draft #decision @16:10"'; sleep 1; shot capture-bar-typed-chips
+          osa 'tell application "System Events" to key code 36'; sleep 2; shot capture-bar-saved
+          say "7 Ctrl+Opt+N quick note"
+          "$RUNNER_TEMP/key" N; sleep 2; shot note-bar
+          osa 'tell application "System Events" to keystroke "Idea: batch the retry metrics"'; sleep 1; osa 'tell application "System Events" to key code 36'; sleep 2; shot note-saved
+          say "8 Cmd+O open the full window"
+          "$RUNNER_TEMP/key" open; sleep 3; shot window-today
+          for t in 2 3 4 5; do osa "tell application \"System Events\" to keystroke \"$t\" using command down"; sleep 2; shot "window-tab-$t"; done
+          say "9 Ctrl+Opt+D discreet mode on, window and panel"
+          "$RUNNER_TEMP/key" D; sleep 3; shot discreet-on-window
+          osa 'tell application "System Events" to tell process "Cadence" to click menu bar item 1 of menu bar 2'; sleep 2; shot discreet-on-panel
+          "$RUNNER_TEMP/key" D; sleep 2; shot discreet-off
+          say "10 Cmd+, settings"
+          "$RUNNER_TEMP/key" settings; sleep 3; shot settings
+          osa 'tell application "System Events" to tell process "Cadence" to get name of every UI element of window 1'
+          say "11 right-click menu of the mark"
+          osa 'tell application "System Events" to tell process "Cadence" to perform action "AXShowMenu" of menu bar item 1 of menu bar 2'; sleep 2; shot mark-menu
+          osa 'tell application "System Events" to key code 53'
+          say "12 dark appearance"
+          osa 'tell application "System Events" to tell appearance preferences to set dark mode to true'; sleep 3; shot dark-window
+          osa 'tell application "System Events" to tell appearance preferences to set dark mode to false'
+          say "13 data check: events written by the UI show in the CLI"
+          C="$(swift build -c release --show-bin-path)/cadence"
+          { echo '$ cadence today'; CADENCE_HOME="$D" "$C" today 2>&1 | head -40; echo '$ cadence standup'; CADENCE_HOME="$D" "$C" standup 2>&1 | head -30; echo '$ cadence verify/export'; CADENCE_HOME="$D" "$C" export --help 2>&1 | head -20; } | tee "$OUT/11-data-after-ui.txt"
+          ls -laR "$D" > "$OUT/12-store-tree.txt" 2>&1
+          sleep 3; pkill -INT screencapture || true; sleep 3; kill %1 2>/dev/null || true
+          say "done"
+
+      - name: Build the walkthrough video (from run.mov, else from stills) and a step index
+        if: always()
+        run: |
+          cd "$OUT"
+          brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg >/dev/null 2>&1 || true
+          if [ -s run.mov ] && ffprobe -v error -show_entries format=duration run.mov >/dev/null 2>&1; then
+            ffmpeg -y -i run.mov -vf "scale=1280:-2,fps=15" -c:v libx264 -crf 30 -preset veryfast -an walkthrough.mp4 2>&1 | tail -2
+            echo "video source: screencapture -v" > video-source.txt
+          else
+            ffmpeg -y -framerate 2 -pattern_type glob -i 'tick-*.png' -vf "scale=1280:-2" -c:v libx264 -crf 30 -pix_fmt yuv420p walkthrough.mp4 2>&1 | tail -2 || true
+            echo "video source: stitched stills at 2 fps (screencapture -v was not available)" > video-source.txt
+          fi
+          ls -la walkthrough.mp4 video-source.txt 2>&1; cat video-source.txt
+          rm -f tick-*.png
+          grep STEP 08-driver.log > steps.txt || true
+          du -sh "$OUT"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cadence-mac-run
-          path: |
-            out
-            commit.txt
+          name: cadence-mac-ui-test
+          path: out
           retention-days: 3
