@@ -1,0 +1,99 @@
+name: probe-screen-capture-macos
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - name: Setup, versions, protections
+        run: |
+          mkdir -p "$OUT"
+          { sw_vers; id; echo "--- csrutil"; csrutil status 2>&1; echo "--- TCC db files"; ls -lO "$HOME/Library/Application Support/com.apple.TCC/" "/Library/Application Support/com.apple.TCC/" 2>&1; echo "--- screen"; system_profiler SPDisplaysDataType 2>&1 | head -20; } 2>&1 | tee "$OUT/00-env.txt"
+          brew install ffmpeg >/dev/null 2>&1 || true
+          ffmpeg -version | head -1 | tee -a "$OUT/00-env.txt"
+      - name: Put a visible window on screen
+        continue-on-error: true
+        run: |
+          open -a TextEdit; sleep 3
+          osascript -e 'tell application "TextEdit" to make new document with properties {text:"PROBE WINDOW VISIBLE"}' 2>&1 | tee "$OUT/01-textedit.txt" || true
+          sleep 2
+      - name: "Method 0: baseline screencapture, no changes"
+        continue-on-error: true
+        run: |
+          screencapture -x "$OUT/m0-baseline.png" 2>&1 | tee "$OUT/m0.txt"; ls -la "$OUT/m0-baseline.png" | tee -a "$OUT/m0.txt"
+      - name: "Method 1: TCC rows (user + system DB) then restart tccd"
+        continue-on-error: true
+        run: |
+          {
+          for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+            echo "== $db"
+            sudo sqlite3 "$db" ".schema access" 2>&1 | head -5
+            for c in /bin/bash /bin/zsh /usr/sbin/screencapture /usr/bin/osascript /usr/bin/swift /usr/bin/swiftc "$(which ffmpeg)" /opt/hca/hosted-compute-agent /usr/local/opt/runner/provisioner/provisioner; do
+              for s in kTCCServiceScreenCapture kTCCServiceAccessibility kTCCServicePostEvent kTCCServiceListenEvent; do
+                sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service,client,client_type,auth_value,auth_reason,auth_version,flags) VALUES('$s','$c',1,2,4,1,0);" 2>&1 | head -1
+              done
+            done
+            for c in com.apple.Terminal; do
+              for s in kTCCServiceScreenCapture kTCCServiceAccessibility kTCCServicePostEvent kTCCServiceListenEvent; do
+                sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service,client,client_type,auth_value,auth_reason,auth_version,flags) VALUES('$s','$c',0,2,4,1,0);" 2>&1 | head -1
+              done
+            done
+            echo "-- readback ScreenCapture/Accessibility rows (auth_value=2):"
+            sudo sqlite3 "$db" "select service,client,client_type,auth_value from access where service in ('kTCCServiceScreenCapture','kTCCServiceAccessibility') and auth_value=2 order by service,client;" 2>&1
+          done
+          sudo killall tccd 2>&1 || true; killall tccd 2>&1 || true; sleep 3
+          } 2>&1 | tee "$OUT/m1-tcc.txt"
+          screencapture -x "$OUT/m1-after-tcc.png" 2>&1 | tee -a "$OUT/m1-tcc.txt"
+      - name: "Method 2: capture from a Terminal.app-launched shell (Terminal already holds Accessibility/AppleEvents)"
+        continue-on-error: true
+        run: |
+          rm -f /tmp/m2.png /tmp/m2.done
+          osascript -e 'tell application "Terminal" to do script "screencapture -x /tmp/m2.png; touch /tmp/m2.done"' 2>&1 | tee "$OUT/m2.txt" || true
+          for i in $(seq 1 20); do [ -f /tmp/m2.done ] && break; sleep 1; done
+          cp /tmp/m2.png "$OUT/m2-via-terminal.png" 2>&1 | tee -a "$OUT/m2.txt" || true
+      - name: "Method 3: screencapture -v video (5 s)"
+        continue-on-error: true
+        run: |
+          rm -f "$OUT/m3-sc-video.mov"
+          screencapture -v -V 5 "$OUT/m3-sc-video.mov" > "$OUT/m3.txt" 2>&1 || echo "exit $?" >> "$OUT/m3.txt"
+          cat "$OUT/m3.txt"; ls -la "$OUT/m3-sc-video.mov" 2>&1 | tee -a "$OUT/m3.txt"
+      - name: "Method 4: ffmpeg avfoundation screen capture (5 s)"
+        continue-on-error: true
+        run: |
+          { ffmpeg -f avfoundation -list_devices true -i "" 2>&1 | head -30
+            ffmpeg -y -f avfoundation -framerate 15 -capture_cursor 1 -i "Capture screen 0" -t 5 -pix_fmt yuv420p "$OUT/m4-ffmpeg.mp4" 2>&1 | tail -15
+            ls -la "$OUT/m4-ffmpeg.mp4"; } 2>&1 | tee "$OUT/m4.txt"
+          ffmpeg -y -i "$OUT/m4-ffmpeg.mp4" -frames:v 1 "$OUT/m4-frame.png" >/dev/null 2>&1 || true
+      - name: "Method 5: CoreGraphics capture of the whole display from Swift"
+        continue-on-error: true
+        run: |
+          cat > /tmp/cg.swift <<'SW'
+          import CoreGraphics
+          import Foundation
+          import ImageIO
+          import UniformTypeIdentifiers
+          let did = CGMainDisplayID()
+          print("preflight screen access:", CGPreflightScreenCaptureAccess())
+          if let img = CGDisplayCreateImage(did) {
+            let url = URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL
+            let d = CGImageDestinationCreateWithURL(url, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d); print("wrote", img.width, img.height)
+          } else { print("CGDisplayCreateImage returned nil") }
+          let l = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+          print("on-screen windows:", l.count, "named owners:", Set(l.compactMap { $0[kCGWindowOwnerName as String] as? String }).sorted())
+          SW
+          sed -i '' 's/^          //' /tmp/cg.swift
+          { swiftc -O /tmp/cg.swift -o /tmp/cg 2>&1 | head -10; /tmp/cg "$OUT/m5-cg.png"; } 2>&1 | tee "$OUT/m5.txt"
+      - name: Brightness stats per image (black desktop vs real content)
+        if: always()
+        run: |
+          cd "$OUT"
+          for f in *.png; do printf "%s " "$f"; ffmpeg -v error -i "$f" -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -f null - 2>&1 | head -1; done | tee 99-yavg.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capture-probe
+          path: out
+          retention-days: 3
