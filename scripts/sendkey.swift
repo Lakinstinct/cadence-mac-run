@@ -10,7 +10,7 @@ let codes: [String: CGKeyCode] = [
   "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13,
   "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26,
   "8": 28, "0": 29, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46,
-  "return": 36, "tab": 48, "space": 49, "delete": 51, "esc": 53, "comma": 43, "period": 47,
+  "return": 36, "tab": 48, "space": 49, "delete": 51, "esc": 53, "comma": 43, "period": 47, "left": 123, "right": 124, "down": 125, "up": 126,
 ]
 let modCodes: [(String, CGKeyCode, CGEventFlags)] = [
   ("ctrl", 59, .maskControl), ("opt", 58, .maskAlternate), ("cmd", 55, .maskCommand), ("shift", 56, .maskShift),
@@ -47,6 +47,15 @@ func click(_ x: Double, _ y: Double) {
   post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left))
 }
 
+func rclick(_ x: Double, _ y: Double) {
+  let p = CGPoint(x: x, y: y)
+  post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .right))
+  usleep(150_000)
+  post(CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: p, mouseButton: .right))
+  usleep(80_000)
+  post(CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: p, mouseButton: .right))
+}
+
 let a = CommandLine.arguments
 guard a.count >= 3 else { print("usage: sendkey key <k> [mods] | type <text> | click <x> <y>"); exit(2) }
 switch a[1] {
@@ -55,6 +64,7 @@ case "key":
   key(c, mods: a.count > 3 ? a[3].split(separator: "+").map(String.init) : [])
 case "type": typeText(a[2])
 case "click": guard a.count >= 4, let x = Double(a[2]), let y = Double(a[3]) else { exit(2) }; click(x, y)
+case "rclick": guard a.count >= 4, let x = Double(a[2]), let y = Double(a[3]) else { exit(2) }; rclick(x, y)
 default: print("unknown command"); exit(2)
 }
 print("sent \(a[1]) \(a[2...].joined(separator: " "))")
