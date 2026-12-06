@@ -1,0 +1,79 @@
+name: run-original-cadence-mac
+on: workflow_dispatch
+jobs:
+  run:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Clone original (Apache-2.0, ashwingopalsamy/Cadence)
+        run: git clone --depth 1 https://github.com/ashwingopalsamy/Cadence.git "$HOME/cad" && cd "$HOME/cad" && git rev-parse HEAD | tee "$GITHUB_WORKSPACE/commit.txt"
+      - name: Versions
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          { sw_vers; swift --version; xcodebuild -version; } 2>&1 | tee "$GITHUB_WORKSPACE/out/00-versions.txt"
+      - name: Build + core tests
+        run: |
+          cd "$HOME/cad"
+          swift build -c release --product cadence 2>&1 | tail -15 | tee "$GITHUB_WORKSPACE/out/01-build-cli.txt"
+          (swift test --skip CadenceUITests.Snapshot --skip CadenceUITests.CLIWriteLatencyTests 2>&1 | tail -40) | tee "$GITHUB_WORKSPACE/out/02-tests.txt" || true
+      - name: Build the real app bundle (ad-hoc signed)
+        run: cd "$HOME/cad" && make app 2>&1 | tail -20 | tee "$GITHUB_WORKSPACE/out/03-app.txt" && ls -la build/Cadence.app/Contents/MacOS
+      - name: CLI end to end on a scratch store
+        continue-on-error: true
+        run: |
+          cd "$HOME/cad"; export CADENCE_HOME="$RUNNER_TEMP/cli-home"; mkdir -p "$CADENCE_HOME"
+          C="$(swift build -c release --show-bin-path)/cadence"
+          {
+          for c in "doctor" "today" 'log "Merged ACME-482913 retry fix @14:30"' 'plan add "Draft the idempotency ADR"' "today" "standup" "today --json"; do
+            echo "\$ cadence $c"; eval "$C $c" 2>&1 | head -40; echo
+          done
+          } | tee "$GITHUB_WORKSPACE/out/04-cli-flow.txt"
+          $C --help 2>&1 | tee "$GITHUB_WORKSPACE/out/05-cli-help.txt" | head -60
+      - name: Snapshot suite (renders every surface light/dark)
+        continue-on-error: true
+        run: |
+          cd "$HOME/cad"
+          swift test --filter CadenceUITests.Snapshot 2>&1 | tail -20 | tee "$GITHUB_WORKSPACE/out/06-snapshots.txt"
+          mkdir -p "$GITHUB_WORKSPACE/out/suite" && cp -R docs/snapshots/suite/. "$GITHUB_WORKSPACE/out/suite/" 2>/dev/null || true
+      - name: Token sheets (real SwiftUI surfaces incl. settings, capture bar, panel)
+        continue-on-error: true
+        run: cd "$HOME/cad" && make token-sheet 2>&1 | tail -10 | tee "$GITHUB_WORKSPACE/out/07-tokensheet.txt"; mkdir -p "$GITHUB_WORKSPACE/out/sheets" && cp "$HOME/cad"/docs/snapshots/*.png "$GITHUB_WORKSPACE/out/sheets/" || true
+      - name: Launch the real app, drive it, record screen
+        continue-on-error: true
+        run: |
+          cd "$HOME/cad"
+          D="$HOME/Library/Containers/in.ashwingopalsamy.cadence/Data/Library/Application Support/Cadence-dev"
+          mkdir -p "$D"
+          export CADENCE_HOME="$D"
+          (swift build -c release --show-bin-path >/dev/null; "$(swift build -c release --show-bin-path)/cadence" demo seed) 2>&1 | tee "$GITHUB_WORKSPACE/out/08-seed.txt" || true
+          osascript -e 'tell application "System Events" to get name of every process' >/dev/null 2>&1 || echo "osascript/System Events: not permitted" | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt"
+          screencapture -x "$GITHUB_WORKSPACE/out/10-desktop-before.png" || echo "screencapture failed" | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt"
+          (screencapture -v -V 45 "$GITHUB_WORKSPACE/out/run.mov" &) ; sleep 2
+          (CADENCE_HOME="$D" build/Cadence.app/Contents/MacOS/Cadence > "$GITHUB_WORKSPACE/out/09-app.log" 2>&1 &) ; sleep 8
+          screencapture -x "$GITHUB_WORKSPACE/out/11-after-launch.png" || true
+          # Hotkeys as real key events: ctrl+opt+L capture, ctrl+opt+N note, ctrl+opt+D discreet, cmd+, settings
+          cat > "$RUNNER_TEMP/key.swift" <<'SW'
+          import CoreGraphics, Foundation
+          func press(_ k: CGKeyCode, _ f: CGEventFlags) { for d in [true,false] { let e = CGEvent(keyboardEventSource: nil, virtualKey: k, keyDown: d)!; e.flags = f; e.post(tap: .cghidEventTap) }; usleep(300000) }
+          let a = CommandLine.arguments[1]
+          switch a { case "L": press(37, [.maskControl,.maskAlternate]); case "N": press(45, [.maskControl,.maskAlternate]); case "D": press(2, [.maskControl,.maskAlternate]); case "settings": press(43,.maskCommand); default: break }
+          SW
+          sed -i 's/^          //' "$RUNNER_TEMP/key.swift"
+          for k in L N D settings; do
+            swiftc -O "$RUNNER_TEMP/key.swift" -o "$RUNNER_TEMP/key" 2>>"$GITHUB_WORKSPACE/out/09-app.log" || break
+            "$RUNNER_TEMP/key" $k; sleep 3
+            screencapture -x "$GITHUB_WORKSPACE/out/12-after-hotkey-$k.png" || true
+            osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+          done
+          sleep 5; pkill -INT screencapture || true; sleep 2
+          ls -la "$GITHUB_WORKSPACE/out" | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt"
+          sqlite3 "$D"/*.sqlite* "select count(*) from sqlite_master" 2>&1 | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt" || ls -R "$D" | head -30 | tee -a "$GITHUB_WORKSPACE/out/08-seed.txt"
+          mkdir -p "$GITHUB_WORKSPACE/out/store" && ls -laR "$D" > "$GITHUB_WORKSPACE/out/store/tree.txt" 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cadence-mac-run
+          path: |
+            out
+            commit.txt
+          retention-days: 3
