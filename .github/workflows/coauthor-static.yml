@@ -15,6 +15,7 @@ jobs:
       - name: Prepare workspace and fetch the pinned DMG
         run: |
           set -uo pipefail
+          set +e
           OUT="$RUNNER_TEMP/coauthor-static"
           mkdir -p "$OUT"
           echo "OUT=$OUT" >> "$GITHUB_ENV"
@@ -39,6 +40,7 @@ jobs:
       - name: 1. Signing, notarisation, entitlements
         run: |
           set -uo pipefail
+          set +e
           F="$OUT/02-codesign.txt"
           : > "$F"
           echo "=== spctl -a -vvv (app) ===" >> "$F"
@@ -58,6 +60,7 @@ jobs:
       - name: 2. Info.plist
         run: |
           set -uo pipefail
+          set +e
           F="$OUT/03-infoplist.txt"
           PL="$APP/Contents/Info.plist"
           {
@@ -78,6 +81,7 @@ jobs:
       - name: 3. Linked libraries (otool -L)
         run: |
           set -uo pipefail
+          set +e
           F="$OUT/04-otool.txt"
           : > "$F"
           echo "=== main executable: $MAIN_EXEC ===" >> "$F"
@@ -99,6 +103,7 @@ jobs:
       - name: 4. Symbols and strings
         run: |
           set -uo pipefail
+          set +e
           D="$OUT/05-symbols-strings"
           mkdir -p "$D"
           { echo "$MAIN_EXEC"; \
@@ -135,6 +140,7 @@ jobs:
       - name: "5. Bundle contents - large files, model weights, Electron"
         run: |
           set -uo pipefail
+          set +e
           F="$OUT/10-bundle-contents.txt"
           {
             echo "=== files over 20 MB ==="
@@ -156,6 +162,7 @@ jobs:
       - name: 6. Bundle layout to two levels
         run: |
           set -uo pipefail
+          set +e
           F="$OUT/11-bundle-tree.txt"
           { echo "=== $APP (two levels) ==="; \
             find "$APP" -maxdepth 2 -print | sort | sed "s|$APP|Coauthor.app|"; } | tee "$F"
@@ -163,6 +170,7 @@ jobs:
       - name: Summary
         run: |
           set -uo pipefail
+          set +e
           D="$OUT"
           team="$(grep -m1 -E '^TeamIdentifier=' "$D/02-codesign.txt" | cut -d= -f2- || true)"
           authority="$(grep -m1 -E '^Authority=' "$D/02-codesign.txt" | cut -d= -f2- || true)"
