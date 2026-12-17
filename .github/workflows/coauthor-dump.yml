@@ -1,0 +1,186 @@
+name: Coauthor full dump
+
+# Static only. Nothing from the app is executed; the DMG is pinned and verified first.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Prepare workspace and fetch the pinned DMG
+        run: |
+          set -uo pipefail
+          set +e
+          D="$RUNNER_TEMP/coauthor-dump"
+          mkdir -p "$D"
+          echo "D=$D" >> "$GITHUB_ENV"
+          DMG_URL="https://github.com/shobhit99/coauthor-releases/releases/download/v0.1.2/Coauthor-0.1.2.dmg"
+          DMG_SHA="9649d32dac130d979e0e1c5acc0cf333cdecf418633c51966f972edd0d55b2a9"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+               --max-time 600 --output "$RUNNER_TEMP/coauthor.dmg" "$DMG_URL"
+          { echo "url: $DMG_URL"
+            echo "expected: $DMG_SHA"
+            echo "actual:   $(shasum -a 256 "$RUNNER_TEMP/coauthor.dmg" | awk '{print $1}')"; } > "$D/00-dmg.txt"
+          echo "$DMG_SHA  $RUNNER_TEMP/coauthor.dmg" | shasum -a 256 -c - >> "$D/00-dmg.txt"
+          mkdir -p "$RUNNER_TEMP/mnt"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/mnt" "$RUNNER_TEMP/coauthor.dmg" > "$D/01-hdiutil.txt" 2>&1
+          APP_SRC="$(find "$RUNNER_TEMP/mnt" -maxdepth 2 -name '*.app' -print -quit)"
+          echo "app at: $APP_SRC" >> "$D/01-hdiutil.txt"
+          cp -R "$APP_SRC" "$D/Coauthor.app"
+          hdiutil detach "$RUNNER_TEMP/mnt" >> "$D/01-hdiutil.txt" 2>&1
+          echo "APP=$D/Coauthor.app" >> "$GITHUB_ENV"
+          echo "BIN=$D/binaries" >> "$GITHUB_ENV"
+          echo "PLIST=$D/plists" >> "$GITHUB_ENV"
+          mkdir -p "$D/binaries" "$D/plists"
+
+      - name: Enumerate every Mach-O and dylib in the bundle
+        run: |
+          set -uo pipefail
+          set +e
+          : > "$D/macho-list.txt"
+          find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -qE 'Mach-O|dynamically linked'; then
+              printf '%s\n' "$f" >> "$D/macho-list.txt"
+            fi
+          done
+          echo "mach-o files: $(wc -l < "$D/macho-list.txt" | tr -d ' ')" | tee "$D/02-macho-count.txt"
+
+      - name: 1. otool -L, otool -hv and nm -a on each Mach-O, one file per binary
+        run: |
+          set -uo pipefail
+          set +e
+          while IFS= read -r bin; do
+            name="$(printf '%s' "${bin#$APP/}" | tr '/' '_')"
+            { echo "binary: ${bin#$APP/}"; echo; echo "=== otool -L ==="; otool -L "$bin" 2>&1; } > "$BIN/$name.otool-L.txt"
+            { echo "binary: ${bin#$APP/}"; echo; echo "=== otool -hv ==="; otool -hv "$bin" 2>&1; } > "$BIN/$name.otool-hv.txt"
+            nm -a "$bin" > "$BIN/$name.nm-a.txt" 2>&1
+          done < "$D/macho-list.txt"
+          ls -1 "$BIN" | wc -l | sed 's/^/files written: /' | tee "$D/03-otool-nm.txt"
+
+      - name: 2. strings -a at full length, one file per binary plus one combined file
+        run: |
+          set -uo pipefail
+          set +e
+          : > "$D/all-strings.txt"
+          while IFS= read -r bin; do
+            name="$(printf '%s' "${bin#$APP/}" | tr '/' '_')"
+            strings -a "$bin" > "$BIN/$name.strings.txt" 2>&1
+            { echo "##### ${bin#$APP/} #####"; cat "$BIN/$name.strings.txt"; echo; } >> "$D/all-strings.txt"
+          done < "$D/macho-list.txt"
+          du -h "$D/all-strings.txt" | tee "$D/04-strings-size.txt"
+
+      - name: 3. plutil -p for every plist in the bundle
+        run: |
+          set -uo pipefail
+          set +e
+          : > "$D/all-plists.txt"
+          find "$APP" -name '*.plist' -type f -print0 | while IFS= read -r -d '' p; do
+            name="$(printf '%s' "${p#$APP/}" | tr '/' '_')"
+            { echo "##### ${p#$APP/} #####"; plutil -p "$p" 2>&1; echo; } > "$PLIST/$name.plutil-p.txt"
+            cat "$PLIST/$name.plutil-p.txt" >> "$D/all-plists.txt"
+          done
+          ls -1 "$PLIST" | wc -l | sed 's/^/plists written: /' | tee "$D/05-plists.txt"
+
+      - name: 4. codesign detail and entitlements for the app, helpers, frameworks, and the chain
+        run: |
+          set -uo pipefail
+          set +e
+          F="$D/06-codesign.txt"
+          : > "$F"
+          echo "=== spctl -a -vvv ===" >> "$F"
+          spctl -a -vvv -t exec "$APP" >> "$F" 2>&1
+          echo >> "$F"
+          echo "=== codesign -dvvv --entitlements - (app) ===" >> "$F"
+          codesign -dvvv --entitlements - "$APP" >> "$F" 2>&1
+          echo >> "$F"
+          find "$APP" \( -name '*.app' -o -name '*.framework' -o -name '*.xpc' -o -name '*.dylib' \) -print | sort | while IFS= read -r item; do
+            echo "=== codesign -dvvv --entitlements - ${item#$APP/} ===" >> "$F"
+            codesign -dvvv --entitlements - "$item" >> "$F" 2>&1
+            echo >> "$F"
+          done
+          echo "=== codesign --verify --deep --strict --verbose=4 ===" >> "$F"
+          codesign --verify --deep --strict --verbose=4 "$APP" >> "$F" 2>&1
+          echo >> "$F"
+          echo "=== signing certificates as printed by codesign (Authority lines) ===" >> "$F"
+          grep -E '^Authority=' "$F" | sort -u >> "$F"
+
+      - name: 5. Full tree with sizes, full file list, sha256 of every file
+        run: |
+          set -uo pipefail
+          set +e
+          { echo "=== bundle tree, full depth, with sizes ==="; find "$APP" -exec ls -ld {} \; ; } > "$D/07-tree-with-sizes.txt"
+          { echo "=== full file list (paths only) ==="; find "$APP" | sort; } > "$D/08-file-list.txt"
+          { echo "=== sha256 of every file ==="; find "$APP" -type f -print0 | xargs -0 shasum -a 256; } > "$D/09-sha256.txt"
+          wc -l < "$D/09-sha256.txt" | sed 's/^/hashed files: /' | tee "$D/10-hashes.txt"
+
+      - name: 6. Greps from the full dumps
+        run: |
+          set -uo pipefail
+          set +e
+          S="$D/all-strings.txt"
+          { echo "=== every http/https URL, full lines ==="; grep -Eio 'https?://[^[:space:]]+' "$S"; } > "$D/11-http-strings.txt"
+          { echo "=== http/https hosts, by count ==="; grep -Eoi 'https?://[a-zA-Z0-9._-]+' "$S" | sed -E 's#https?://##' | tr 'A-Z' 'a-z' | sort | uniq -c | sort -rn; } > "$D/12-hosts.txt"
+          { echo "=== model extensions ==="; grep -Eoi '[A-Za-z0-9._/-]*\.(gguf|safetensors|bin|mlmodel|mlpackage|onnx|pt|pth)' "$S" | sort -u; } > "$D/13-model-extensions.txt"
+          { echo "=== model filenames ==="; grep -Eio '[A-Za-z0-9._-]+\.(gguf|safetensors|mlmodel|mlpackage|onnx)' "$S" | sort -u; } > "$D/14-model-filenames.txt"
+          { echo "=== /Users/ paths ==="; grep -Eo '/Users/[^"[:space:]]+' "$S" | sort | uniq -c | sort -rn; } > "$D/15-users-paths.txt"
+          { echo "=== sk- / pk- shaped keys ==="; grep -Eo '(sk|pk|rk|whsec)[-_][A-Za-z0-9_-]{8,}' "$S" | sort | uniq -c | sort -rn; } > "$D/16-key-shaped-strings.txt"
+          for f in 11 12 13 14 15 16; do printf '%s lines: %s\n' "$f" "$(wc -l < "$D/$f"-*.txt | tr -d ' ')"; done | tee "$D/17-grep-counts.txt"
+
+      - name: 7. README for the dump
+        run: |
+          set -uo pipefail
+          set +e
+          cat > "$D/README.txt" <<'TXT'
+          Coauthor 0.1.2 - full static dump. Nothing from the app was executed; the DMG was verified against its pinned sha256 before mounting.
+
+          00-dmg.txt              URL, expected and actual sha256 of the DMG, and the verification result.
+          01-hdiutil.txt          hdiutil attach/detach output and the path the .app was copied from.
+          02-macho-count.txt      How many Mach-O files the bundle contains.
+          03-otool-nm.txt         Count of files written under binaries/.
+          04-strings-size.txt     Size of the combined strings dump.
+          05-plists.txt           Count of plists written under plists/.
+          06-codesign.txt         spctl, codesign -dvvv --entitlements - for the app and every helper/framework/xpc/dylib, deep verify, and the Authority lines.
+          07-tree-with-sizes.txt  Every path in the bundle with permissions, owner, size and date.
+          08-file-list.txt        Every path in the bundle, sorted.
+          09-sha256.txt           sha256 of every file in the bundle.
+          10-hashes.txt           Count of hashed files.
+          11-http-strings.txt     Every http/https URL string found in the strings dumps, full lines.
+          12-hosts.txt            Those URLs reduced to hosts, counted.
+          13-model-extensions.txt Every string ending in a model file extension.
+          14-model-filenames.txt  Those strings reduced to distinct filenames.
+          15-users-paths.txt      Every /Users/ path in the strings dumps, counted.
+          16-key-shaped-strings.txt  Strings shaped like sk-/pk-/rk-/whsec secrets, counted.
+          17-grep-counts.txt      Line counts for each grep output above.
+          all-strings.txt         Every strings -a dump concatenated, with a header per binary.
+          all-plists.txt          Every plutil -p dump concatenated, with a header per plist.
+          binaries/<path>.<tool>.txt   One file per Mach-O per tool: .otool-L, .otool-hv, .nm-a, .strings, named by the binary's path with slashes replaced by underscores.
+          plists/<path>.plutil-p.txt   One file per plist, named by path with slashes replaced by underscores.
+          TXT
+          ls -1 "$D" | tee "$D/18-contents.txt"
+
+      - name: Compress at maximum
+        run: |
+          set -uo pipefail
+          set +e
+          cd "$RUNNER_TEMP"
+          tar -cf coauthor-dump.tar coauthor-dump
+          gzip -9 -k coauthor-dump.tar
+          mv coauthor-dump.tar.gz coauthor-dump-0.1.2.tar.gz
+          ls -l coauthor-dump-0.1.2.tar.gz | tee "$RUNNER_TEMP/compressed-size.txt"
+          du -sh coauthor-dump | tee -a "$RUNNER_TEMP/compressed-size.txt"
+
+      - name: Upload
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coauthor-dump-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/coauthor-dump-0.1.2.tar.gz
+            ${{ runner.temp }}/compressed-size.txt
+          retention-days: 7
+          if-no-files-found: warn
