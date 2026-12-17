@@ -1,0 +1,201 @@
+name: Coauthor static inspection
+
+# Static only: nothing from the app is executed. The DMG is pinned and verified before use.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: Prepare workspace and fetch the pinned DMG
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/coauthor-static"
+          mkdir -p "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          DMG_URL="https://github.com/shobhit99/coauthor-releases/releases/download/v0.1.2/Coauthor-0.1.2.dmg"
+          DMG_SHA="9649d32dac130d979e0e1c5acc0cf333cdecf418633c51966f972edd0d55b2a9"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+               --max-time 600 --output "$RUNNER_TEMP/coauthor.dmg" "$DMG_URL"
+          { echo "url: $DMG_URL"; echo "expected: $DMG_SHA"; \
+            echo "actual:   $(shasum -a 256 "$RUNNER_TEMP/coauthor.dmg" | awk '{print $1}')"; } | tee "$OUT/00-dmg.txt"
+          echo "$DMG_SHA  $RUNNER_TEMP/coauthor.dmg" | shasum -a 256 -c - | tee -a "$OUT/00-dmg.txt"
+          mkdir -p "$RUNNER_TEMP/mnt"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/mnt" "$RUNNER_TEMP/coauthor.dmg" \
+            | tee "$OUT/01-hdiutil-attach.txt"
+          APP_SRC="$(find "$RUNNER_TEMP/mnt" -maxdepth 2 -name '*.app' -print -quit)"
+          echo "app at: $APP_SRC" | tee -a "$OUT/01-hdiutil-attach.txt"
+          if [ -z "$APP_SRC" ]; then echo "NO APP FOUND" | tee -a "$OUT/01-hdiutil-attach.txt"; exit 1; fi
+          cp -R "$APP_SRC" "$OUT/Coauthor.app"
+          hdiutil detach "$RUNNER_TEMP/mnt" | tee -a "$OUT/01-hdiutil-attach.txt"
+          echo "APP=$OUT/Coauthor.app" >> "$GITHUB_ENV"
+          du -sh "$OUT/Coauthor.app" | tee -a "$OUT/01-hdiutil-attach.txt"
+
+      - name: 1. Signing, notarisation, entitlements
+        run: |
+          set -uo pipefail
+          F="$OUT/02-codesign.txt"
+          : > "$F"
+          echo "=== spctl -a -vvv (app) ===" >> "$F"
+          spctl -a -vvv -t exec "$APP" >> "$F" 2>&1 || true
+          echo >> "$F"
+          echo "=== codesign -dv --entitlements - (app) ===" >> "$F"
+          codesign -dv --entitlements - "$APP" >> "$F" 2>&1 || true
+          echo >> "$F"
+          while IFS= read -r bin; do
+            echo "=== codesign -dv --entitlements - ${bin#$APP/} ===" >> "$F"
+            codesign -dv --entitlements - "$bin" >> "$F" 2>&1 || true
+            echo >> "$F"
+          done < <(find "$APP" \( -name '*.framework' -o -name '*.app' -o -name '*.xpc' -o -name '*.dylib' \) -maxdepth 6 -print | sort)
+          echo "=== codesign --verify --deep --strict ===" >> "$F"
+          codesign --verify --deep --strict --verbose=2 "$APP" >> "$F" 2>&1 || true
+
+      - name: 2. Info.plist
+        run: |
+          set -uo pipefail
+          F="$OUT/03-infoplist.txt"
+          PL="$APP/Contents/Info.plist"
+          {
+            echo "=== plutil -p ==="
+            plutil -p "$PL" 2>&1 || true
+            echo
+            echo "=== selected keys ==="
+            for k in CFBundleIdentifier CFBundleShortVersionString CFBundleVersion LSMinimumSystemVersion \
+                     LSArchitecturePriority LSUIElement LSBackgroundOnly UIBackgroundModes CFBundleURLTypes \
+                     CFBundleExecutable NSAppTransportSecurity; do
+              printf '%s = ' "$k"
+              /usr/libexec/PlistBuddy -c "Print :$k" "$PL" 2>/dev/null | tr '\n' ' '
+              echo
+            done
+          } | tee "$F"
+          echo "MAIN_EXEC=$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PL" 2>/dev/null)" >> "$GITHUB_ENV"
+
+      - name: 3. Linked libraries (otool -L)
+        run: |
+          set -uo pipefail
+          F="$OUT/04-otool.txt"
+          : > "$F"
+          echo "=== main executable: $MAIN_EXEC ===" >> "$F"
+          otool -L "$MAIN_EXEC" >> "$F" 2>&1 || true
+          while IFS= read -r bin; do
+            echo >> "$F"
+            echo "=== ${bin#$APP/} ===" >> "$F"
+            otool -L "$bin" >> "$F" 2>&1 || true
+          done < <(find "$APP/Contents/Frameworks" "$APP/Contents/Helpers" -type f 2>/dev/null | sort | while IFS= read -r f; do
+                     file -b "$f" | grep -q 'Mach-O' && echo "$f"
+                   done)
+          echo >> "$F"
+          echo "=== distinct linked libraries, whole app ===" >> "$F"
+          grep -hE '^\s+/' "$F" | awk '{print $1}' | sort -u | tee -a "$F" | wc -l | sed 's/^/count: /' | tee -a "$F"
+          echo >> "$F"
+          echo "=== inference-engine grep over the linked list ===" >> "$F"
+          grep -hiE 'llama|ggml|whisper|onnx|coreml|\.mlmodel|mlx|torch' "$F" | sort -u >> "$F" || echo "none matched" >> "$F"
+
+      - name: 4. Symbols and strings
+        run: |
+          set -uo pipefail
+          D="$OUT/05-symbols-strings"
+          mkdir -p "$D"
+          { echo "$MAIN_EXEC"; \
+            find "$APP" -type f -size +1M 2>/dev/null | while IFS= read -r f; do
+              file -b "$f" | grep -q 'Mach-O' && echo "$f"
+            done | xargs -I{} du -k "{}" 2>/dev/null | sort -rn | head -5 | awk '{ $1=""; sub(/^ /,""); print }'; } \
+            | awk '!seen[$0]++' > "$D/binaries.txt"
+          echo "=== binaries inspected ===" | tee "$D/00-binaries.txt"
+          cat "$D/binaries.txt" | sed "s|$APP/||" | tee -a "$D/00-binaries.txt"
+          while IFS= read -r bin; do
+            name="$(echo "${bin#$APP/}" | tr '/' '_')"
+            nm -a "$bin" > "$D/nm-$name.txt" 2>&1 || true
+            strings -a "$bin" > "$D/strings-$name.txt" 2>&1 || true
+          done < "$D/binaries.txt"
+          S="$D/all-strings.txt"
+          cat "$D"/strings-*.txt > "$S" 2>/dev/null || true
+          {
+            echo "=== http/https hosts, by count ==="
+            grep -Eoi 'https?://[a-zA-Z0-9._-]+' "$S" | sed -E 's#https?://##' | tr 'A-Z' 'a-z' | sort | uniq -c | sort -rn
+          } > "$D/06-hosts.txt" 2>&1 || true
+          {
+            echo "=== model file extensions ==="
+            grep -Eoi '[A-Za-z0-9._/-]*\.(gguf|safetensors|bin|mlmodel|mlpackage)' "$S" | sort -u | head -200
+          } > "$D/07-model-extensions.txt" 2>&1 || true
+          {
+            echo "=== vendor domains ==="
+            grep -Ei 'api\.openai|anthropic|huggingface|cloudfront|amazonaws' "$S" | sort | uniq -c | sort -rn | head -100
+          } > "$D/08-vendors.txt" 2>&1 || true
+          {
+            echo "=== /Users/ paths ==="
+            grep -Eo '/Users/[A-Za-z0-9._-]+[^"[:space:]]*' "$S" | sort | uniq -c | sort -rn | head -100
+          } > "$D/09-users-paths.txt" 2>&1 || true
+
+      - name: "5. Bundle contents - large files, model weights, Electron"
+        run: |
+          set -uo pipefail
+          F="$OUT/10-bundle-contents.txt"
+          {
+            echo "=== files over 20 MB ==="
+            find "$APP" -type f -size +20M -exec du -h {} + 2>/dev/null | sort -hr
+            echo
+            echo "=== model-weight candidates ==="
+            find "$APP" -type f \( -iname '*.gguf' -o -iname '*.safetensors' -o -iname '*.mlmodel' \
+                 -o -iname '*.mlpackage' -o -iname '*.onnx' -o -iname '*.bin' -o -iname '*.pt' -o -iname '*.pth' \) \
+                 -exec du -h {} + 2>/dev/null | sort -hr
+            echo
+            echo "=== Electron / asar / bundled runtime ==="
+            find "$APP" \( -name 'Electron Framework' -o -name '*.asar' -o -iname '*electron*' \) -maxdepth 8 -print 2>/dev/null
+            find "$APP/Contents/Resources" -maxdepth 2 -type d -print 2>/dev/null | head -50
+            echo
+            echo "=== total bundle size ==="
+            du -sh "$APP"
+          } | tee "$F"
+
+      - name: 6. Bundle layout to two levels
+        run: |
+          set -uo pipefail
+          F="$OUT/11-bundle-tree.txt"
+          { echo "=== $APP (two levels) ==="; \
+            find "$APP" -maxdepth 2 -print | sort | sed "s|$APP|Coauthor.app|"; } | tee "$F"
+
+      - name: Summary
+        run: |
+          set -uo pipefail
+          D="$OUT"
+          team="$(grep -m1 -E '^TeamIdentifier=' "$D/02-codesign.txt" | cut -d= -f2- || true)"
+          authority="$(grep -m1 -E '^Authority=' "$D/02-codesign.txt" | cut -d= -f2- || true)"
+          notarised="$(grep -m1 -E 'notarized|source=|accepted' "$D/02-codesign.txt" | head -1 || true)"
+          libs="$(grep -E '^count: ' "$D/04-otool.txt" | awk '{print $2}' || true)"
+          engine="$(sed -n '/inference-engine grep over the linked list/,$p' "$D/04-otool.txt" | tail -n +2 | sed '/^$/d' | head -10 || true)"
+          weights="$(sed -n '/model-weight candidates/,/Electron/p' "$D/10-bundle-contents.txt" | sed '1d;$d' | sed '/^$/d' | head -20 || true)"
+          hosts="$(head -15 "$D/05-symbols-strings/06-hosts.txt" || true)"
+          {
+            echo "## Coauthor static inspection"
+            echo
+            echo "- Signing team: ${team:-none printed}; authority: ${authority:-none printed}"
+            echo "- Notarisation: ${notarised:-nothing printed by spctl}"
+            echo "- Distinct linked libraries: ${libs:-0}"
+            echo "- Inference engine linked (llama/ggml/whisper/onnx/coreml/mlx/torch):"
+            if [ -n "$engine" ] && ! echo "$engine" | grep -q '^none matched$'; then
+              echo "$engine" | sed 's/^/  - /'
+            else
+              echo "  - none matched in otool -L output"
+            fi
+            echo "- Model weights inside the bundle:"
+            if [ -n "$weights" ]; then echo "$weights" | sed 's/^/  - /'; else echo "  - none found"; fi
+            echo "- Hosts found in strings, with hit counts:"
+            if [ -n "$hosts" ]; then echo "$hosts" | sed 's/^/  - /'; else echo "  - none matched"; fi
+            echo
+            echo "Everything above is copied from the files in the artifact; the raw dumps are there unedited."
+          } | tee "$D/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coauthor-static-${{ github.run_id }}
+          path: ${{ runner.temp }}/coauthor-static/
+          retention-days: 7
+          if-no-files-found: warn
