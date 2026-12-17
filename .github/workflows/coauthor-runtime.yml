@@ -1,0 +1,66 @@
+name: Coauthor macOS runtime probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      observe_seconds:
+        description: 'Observation window in seconds (30 to 600; no interaction)'
+        required: false
+        default: '180'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      PROBE_ROOT: ${{ runner.temp }}/coauthor-probe
+    steps:
+      - name: Initialize evidence directory
+        shell: bash
+        run: |
+          mkdir -p "$PROBE_ROOT/artifacts"
+          { uname -sm; sw_vers; } > "$PROBE_ROOT/artifacts/runner.txt"
+          printf 'Fresh hosted runner; no account, user data, TCC grants, or GUI automation.\n' >> "$PROBE_ROOT/artifacts/runner.txt"
+
+      - name: Check out the probe only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/coauthor_probe.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify and extract the official DMG
+        run: python3 scripts/coauthor_probe.py prepare
+
+      - name: Launch and observe Coauthor
+        if: ${{ always() }}
+        env:
+          OBSERVE_SECONDS: ${{ inputs.observe_seconds }}
+        run: |
+          if [ -f scripts/coauthor_probe.py ]; then
+            python3 scripts/coauthor_probe.py observe
+          else
+            printf 'No probe script: checkout or preparation failed.\n' >> "$PROBE_ROOT/artifacts/runner.txt"
+          fi
+
+      - name: Print and save the summary
+        if: ${{ always() }}
+        run: |
+          if [ -f scripts/coauthor_probe.py ]; then
+            python3 scripts/coauthor_probe.py summarize
+          else
+            printf 'Coauthor probe did not run: script unavailable. See runner.txt.\n' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload sanitized evidence, including partial results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coauthor-macos-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coauthor-probe/artifacts/
+          retention-days: 3
+          if-no-files-found: warn
