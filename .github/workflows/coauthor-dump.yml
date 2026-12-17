@@ -131,6 +131,132 @@ jobs:
           { echo "=== sk- / pk- shaped keys ==="; grep -Eo '(sk|pk|rk|whsec)[-_][A-Za-z0-9_-]{8,}' "$S" | sort | uniq -c | sort -rn; } > "$D/16-key-shaped-strings.txt"
           for f in 11 12 13 14 15 16; do printf '%s lines: %s\n' "$f" "$(wc -l < "$D/$f"-*.txt | tr -d ' ')"; done | tee "$D/17-grep-counts.txt"
 
+      - name: 8. Assets.car in every bundle
+        run: |
+          set -uo pipefail
+          set +e
+          F="$D/18-assets.txt"
+          : > "$F"
+          find "$APP" -name 'Assets.car' -type f -print0 | while IFS= read -r -d '' car; do
+            echo "##### ${car#$APP/} #####" >> "$F"
+            if command -v assetutil >/dev/null 2>&1; then
+              assetutil --info "$car" >> "$F" 2>&1
+            elif command -v xcrun >/dev/null 2>&1 && xcrun --find assetutil >/dev/null 2>&1; then
+              xcrun assetutil --info "$car" >> "$F" 2>&1
+            else
+              echo "assetutil not present on this runner; header strings follow" >> "$F"
+              strings -a "$car" | head -3000 >> "$F"
+            fi
+            echo >> "$F"
+          done
+          wc -l < "$F" | sed 's/^/lines: /' | tee "$D/19-assets-count.txt"
+
+      - name: 9. Strings, nibs, storyboards and the localisation list
+        run: |
+          set -uo pipefail
+          set +e
+          F="$D/20-localisations.txt"
+          { echo "=== .lproj directories ==="; find "$APP" -type d -name '*.lproj' | sort
+            echo; echo "=== .strings files ==="; find "$APP" -name '*.strings' -type f | sort
+            echo; echo "=== .stringsdict files ==="; find "$APP" -name '*.stringsdict' -type f | sort
+            echo; echo "=== nib / xib / storyboard files ==="; find "$APP" \( -name '*.nib' -o -name '*.xib' -o -name '*.storyboard' -o -name '*.storyboardc' \) | sort
+            echo; echo "=== .strings contents ==="
+            find "$APP" -name '*.strings' -type f | sort | while IFS= read -r s; do
+              echo "##### ${s#$APP/} #####"
+              plutil -convert xml1 -o - "$s" 2>/dev/null || cat "$s"
+              echo
+            done
+            echo "=== .stringsdict contents ==="
+            find "$APP" -name '*.stringsdict' -type f | sort | while IFS= read -r s; do
+              echo "##### ${s#$APP/} #####"; plutil -p "$s" 2>&1; echo
+            done
+            echo "=== nib / xib / storyboard as text ==="
+            find "$APP" \( -name '*.nib' -o -name '*.xib' -o -name '*.storyboard' \) | sort | while IFS= read -r n; do
+              echo "##### ${n#$APP/} #####"
+              if [ -d "$n" ]; then find "$n" -type f | sort; else plutil -p "$n" 2>&1 || strings -a "$n" | head -500; fi
+              echo
+            done; } > "$F"
+
+      - name: 10. Swift demangled symbols and distinct type names
+        run: |
+          set -uo pipefail
+          set +e
+          S="$D/swift"
+          mkdir -p "$S"
+          : > "$S/all-demangled.txt"
+          while IFS= read -r bin; do
+            name="$(printf '%s' "${bin#$APP/}" | tr '/' '_')"
+            nm -a "$bin" 2>/dev/null | awk '{print $NF}' | grep -E '^_?\$s' | sed 's/^_//' > "$S/$name.mangled.txt"
+            if xcrun --find swift-demangle >/dev/null 2>&1; then
+              xcrun swift-demangle < "$S/$name.mangled.txt" > "$S/$name.demangled.txt" 2>/dev/null
+            else
+              cp "$S/$name.mangled.txt" "$S/$name.demangled.txt"
+            fi
+            { echo "##### ${bin#$APP/} #####"; cat "$S/$name.demangled.txt"; echo; } >> "$S/all-demangled.txt"
+          done < "$D/macho-list.txt"
+          grep -Eo '[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z0-9_]+' "$S/all-demangled.txt" | sort -u > "$S/distinct-type-names.txt"
+          wc -l "$S/all-demangled.txt" "$S/distinct-type-names.txt" | tee "$D/21-swift.txt"
+
+      - name: 11. Databases, configs and every embedded bundle
+        run: |
+          set -uo pipefail
+          set +e
+          F="$D/22-databases-configs.txt"
+          { echo "=== sqlite / db files ==="
+            find "$APP" \( -iname '*.sqlite' -o -iname '*.sqlite3' -o -iname '*.db' -o -iname '*.realm' \) -type f -exec ls -l {} \;
+            echo; echo "=== schema of each database ==="
+            find "$APP" \( -iname '*.sqlite' -o -iname '*.sqlite3' -o -iname '*.db' \) -type f | sort | while IFS= read -r db; do
+              echo "##### ${db#$APP/} #####"; sqlite3 "$db" '.schema' 2>&1; echo
+            done
+            echo; echo "=== .json / .yaml / .yml inside the bundle ==="
+            find "$APP" \( -name '*.json' -o -name '*.yaml' -o -name '*.yml' \) -type f | sort | while IFS= read -r j; do
+              echo "##### ${j#$APP/} ($(wc -c < "$j" | tr -d ' ') bytes) #####"
+              if [ "$(wc -c < "$j" | tr -d ' ')" -lt 200000 ]; then cat "$j"; else head -c 200000 "$j"; echo; echo "... truncated at 200000 bytes"; fi
+              echo
+            done
+            echo; echo "=== every embedded .bundle, full listing with sizes ==="
+            find "$APP" -name '*.bundle' -type d -maxdepth 6 | sort | while IFS= read -r b; do
+              echo "##### ${b#$APP/} #####"; find "$b" -exec ls -ld {} \;; echo
+            done; } > "$F"
+
+      - name: 12. Sparkle feed, Polar keys and masked key-shaped strings
+        run: |
+          set -uo pipefail
+          set +e
+          F="$D/23-keys-and-feed.txt"
+          PL="$APP/Contents/Info.plist"
+          { echo "=== Info.plist keys of interest ==="
+            for k in SUFeedURL SUPublicEDKey SUScheduledCheckInterval PolarCheckoutURL PolarCustomerPortalURL PolarOrganizationID PolarProProductID PolarProBenefitID PolarLifetimeProductID PolarLifetimeBenefitID PolarDiscountCode; do
+              printf '%s = %s\n' "$k" "$(/usr/libexec/PlistBuddy -c "Print :$k" "$PL" 2>/dev/null)"
+            done
+            echo; echo "=== key-shaped strings from the full dumps, masked to the first six characters ==="
+            grep -Eo '(sk|pk|rk|whsec)[-_][A-Za-z0-9_-]{8,}' "$D/all-strings.txt" | sort -u | while IFS= read -r k; do
+              printf '%s… (length %s)\n' "$(printf '%s' "$k" | cut -c1-6)" "$(printf '%s' "$k" | wc -c | tr -d ' ')"
+            done; } > "$F"
+
+      - name: 13. Every embedded framework's identity and entitlements
+        run: |
+          set -uo pipefail
+          set +e
+          F="$D/24-frameworks.txt"
+          : > "$F"
+          find "$APP" -name '*.framework' -maxdepth 6 -type d | sort | while IFS= read -r fw; do
+            p="$fw/Versions/Current/Resources/Info.plist"
+            [ -f "$p" ] || p="$fw/Resources/Info.plist"
+            { echo "##### ${fw#$APP/} #####"
+              if [ -f "$p" ]; then
+                echo "identifier: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$p" 2>/dev/null)"
+                echo "version:    $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$p" 2>/dev/null)"
+                echo "build:      $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$p" 2>/dev/null)"
+                echo "minimum:    $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$p" 2>/dev/null)"
+              else
+                echo "no Info.plist found at the usual paths"
+              fi
+              echo "entitlements:"
+              codesign -d --entitlements - "$fw" 2>&1 | sed 's/^/  /'
+              echo; } >> "$F"
+          done
+
       - name: 7. README for the dump
         run: |
           set -uo pipefail
@@ -156,6 +282,16 @@ jobs:
           15-users-paths.txt      Every /Users/ path in the strings dumps, counted.
           16-key-shaped-strings.txt  Strings shaped like sk-/pk-/rk-/whsec secrets, counted.
           17-grep-counts.txt      Line counts for each grep output above.
+          18-assets.txt          Assets.car unpacked: assetutil --info where available, header strings otherwise.
+          19-assets-count.txt    Line count of the asset dump.
+          20-localisations.txt   .lproj list, .strings and .stringsdict contents, nib/xib/storyboard files and their text.
+          21-swift.txt           Line counts of the Swift demangle output and the distinct type-name list.
+          22-databases-configs.txt  sqlite/db files with schemas, every .json/.yaml/.yml inside the bundle, and every embedded .bundle listed with sizes.
+          23-keys-and-feed.txt   Sparkle feed and Polar keys from Info.plist, and key-shaped strings masked to their first six characters.
+          24-frameworks.txt      Each embedded framework's identifier, version, minimum OS and entitlements.
+          swift/<binary>.mangled.txt and .demangled.txt   Swift symbols per Mach-O, mangled and demangled.
+          swift/all-demangled.txt        All demangled symbols concatenated, with a header per binary.
+          swift/distinct-type-names.txt  Distinct type names taken from the demangled symbols.
           all-strings.txt         Every strings -a dump concatenated, with a header per binary.
           all-plists.txt          Every plutil -p dump concatenated, with a header per plist.
           binaries/<path>.<tool>.txt   One file per Mach-O per tool: .otool-L, .otool-hv, .nm-a, .strings, named by the binary's path with slashes replaced by underscores.
