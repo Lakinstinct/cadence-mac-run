@@ -16,12 +16,12 @@ jobs:
   probe:
     runs-on: macos-26
     timeout-minutes: 25
-    env:
-      PROBE_ROOT: ${{ runner.temp }}/coauthor-probe
     steps:
       - name: Initialize evidence directory
         shell: bash
         run: |
+          PROBE_ROOT="$RUNNER_TEMP/coauthor-probe"
+          printf 'PROBE_ROOT=%s\n' "$PROBE_ROOT" >> "$GITHUB_ENV"
           mkdir -p "$PROBE_ROOT/artifacts"
           { uname -sm; sw_vers; } > "$PROBE_ROOT/artifacts/runner.txt"
           printf 'Fresh hosted runner; no account, user data, TCC grants, or GUI automation.\n' >> "$PROBE_ROOT/artifacts/runner.txt"
